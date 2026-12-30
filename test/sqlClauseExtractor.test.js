@@ -1,0 +1,346 @@
+'use strict';
+
+const { expect } = require('chai');
+const extractor = require('..');
+
+describe('sqlClauseExtractor MS Access SQL 子句抽取测试', function() {
+    describe('buildSQLCodeMask()', function() {
+        it('生成长度与原文相同的掩码串，并保留换行', function() {
+            const sql = 'SELECT *\nFROM [视图 1] -- 注释 FROM x\nWHERE a=\'from\'\'where\' /* ORDER BY */ ORDER BY a';
+            const mask = extractor.buildSQLCodeMask(sql);
+
+            expect(mask.length).to.equal(sql.length);
+            expect(mask.split('\n').length).to.equal(sql.split('\n').length);
+            expect(mask.startsWith('SELECT *')).to.equal(true);
+            expect(mask).not.to.include('视图');
+            expect(mask).not.to.include('注释');
+            expect(mask).not.to.include('from');
+            expect(mask).to.include('ORDER BY');
+        });
+
+        it('非字符串或空串返回空串', function() {
+            [undefined, null, 123, {}, '', '   '].forEach((value) => {
+                if (value === '   ') {
+                    expect(extractor.buildSQLCodeMask(value).length).to.equal(3);
+                    return;
+                }
+                expect(extractor.buildSQLCodeMask(value)).to.equal('');
+            });
+        });
+    });
+
+    describe('findTopLevelSQLClauses()', function() {
+        it('只返回顶层子句，忽略子查询、字符串、注释与带引号标识符中的关键字', function() {
+            const sql = "SELECT [where] FROM tblA WHERE id IN (SELECT id FROM tblB WHERE x=1 ORDER BY id) AND note='order by' -- group by\nGROUP BY id HAVING COUNT(*)>0 ORDER BY id DESC";
+            const clauses = extractor.findTopLevelSQLClauses(extractor.buildSQLCodeMask(sql));
+
+            expect(clauses.map((item) => item.keyword)).to.deep.equal(
+                ['SELECT', 'FROM', 'WHERE', 'GROUP BY', 'HAVING', 'ORDER BY']);
+            clauses.forEach((item) => {
+                expect(sql.slice(item.index, item.index + item.length).replace(/\s+/g, ' ').toUpperCase()).to.equal(item.keyword);
+            });
+        });
+
+        it('识别跨行关键字、UNION 与 WITH OWNERACCESS OPTION', function() {
+            const sql = 'SELECT * FROM a WHERE x=1\nGROUP\nBY x UNION ALL SELECT * FROM b ORDER\nBY y WITH OWNERACCESS OPTION';
+            const clauses = extractor.findTopLevelSQLClauses(extractor.buildSQLCodeMask(sql));
+
+            expect(clauses.map((item) => item.keyword)).to.deep.equal(
+                ['SELECT', 'FROM', 'WHERE', 'GROUP BY', 'UNION', 'SELECT', 'FROM', 'ORDER BY', 'WITH OWNERACCESS OPTION']);
+        });
+
+        it('空掩码返回空数组', function() {
+            expect(extractor.findTopLevelSQLClauses('')).to.deep.equal([]);
+            expect(extractor.findTopLevelSQLClauses(null)).to.deep.equal([]);
+        });
+    });
+
+    describe('extractFromTarget()', function() {
+        const cases = [
+            ['基础视图名', 'SELECT a FROM Qry_View1 WHERE a=1', 'Qry_View1'],
+            ['大小写保持原样', 'select a from qry_view1', 'qry_view1'],
+            ['中括号标识符（含空格）', 'SELECT *\nFROM [销售 视图] AS v', '[销售 视图]'],
+            ['schema 点号分隔的中括号标识符', 'SELECT * FROM [dbo].[Qry_View]', '[dbo].[Qry_View]'],
+            ['未加引号且带 schema 的标识符', 'SELECT * FROM dbo.Qry_View WHERE 1=1', 'dbo.Qry_View'],
+            ['双引号标识符', 'SELECT * FROM "My View"', '"My View"'],
+            ['反引号标识符', 'SELECT * FROM `My View`', '`My View`'],
+            ['中括号转义', 'SELECT * FROM [a]]b]', '[a]]b]'],
+            ['未加引号的中文标识符', 'SELECT * FROM 视图名称', '视图名称'],
+            ['FROM 与名称之间的块注释', 'SELECT * FROM /* c */ Qry_View', 'Qry_View'],
+            ['FROM 与名称之间的单行注释', 'SELECT * FROM -- c\nQry_View', 'Qry_View'],
+            ['带别名与连接', 'SELECT * FROM Qry_View AS v INNER JOIN otherView AS o ON o.id=v.id', 'Qry_View'],
+            ['结尾分号', 'SELECT * FROM Qry_View;', 'Qry_View'],
+            ['带引号的保留字标识符', 'SELECT [from] FROM Qry_View WHERE [from]=\'from\'', 'Qry_View'],
+            ['SELECT 列表中的子查询', 'SELECT (SELECT code FROM innerView WHERE x=1) AS c FROM outerView', 'outerView'],
+            ['忽略字符串常量中的 from', "SELECT 'from fake' FROM realView", 'realView'],
+            ['忽略注释中的 from', 'SELECT * /* FROM fake */ FROM realView', 'realView'],
+            ['FROM 后是子查询时取子查询的数据视图', 'SELECT * FROM (SELECT * FROM innerView) AS t', 'innerView'],
+            ['FROM 后子查询带聚合、分组与排序', "SELECT IIF([效期状态]=1,'已过期',IIF([效期状态]=2,'进入效期预警期','未过期')) AS [效期状态], COUNT(*) AS [货品计数] FROM (SELECT * FROM Qry_Data_DtaQryStoPro_Exp ORDER BY 效期状态,[exp]) GROUP BY IIF([效期状态]=1,'已过期',IIF([效期状态]=2,'进入效期预警期','未过期'))", 'Qry_Data_DtaQryStoPro_Exp'],
+            ['多层嵌套子查询', 'SELECT * FROM (SELECT * FROM (SELECT * FROM Qry_View) AS a) AS b', 'Qry_View'],
+            ['双层括号包裹的子查询', 'SELECT * FROM ((SELECT * FROM [dbo].[Qry_View])) AS t', '[dbo].[Qry_View]'],
+            ['子查询中带含有括号的字符串与注释', "SELECT * FROM (SELECT * FROM Qry_View /* ) */ WHERE note='(') AS t", 'Qry_View'],
+            ['子查询中没有 FROM', 'SELECT * FROM (SELECT 1) AS t', ''],
+            ['子查询括号未闭合', 'SELECT * FROM (SELECT * FROM innerView', ''],
+            ['没有 FROM', 'SELECT 1', ''],
+            ['FROM 后缺少名称', 'SELECT * FROM', ''],
+            ['FROM 后直接跟保留字', 'SELECT * FROM WHERE x=1', ''],
+            ['中括号未闭合', 'SELECT * FROM [Qry_View', '']
+        ];
+
+        cases.forEach(([name, sql, expected]) => {
+            it(name, function() {
+                expect(extractor.extractFromTarget(sql)).to.equal(expected);
+            });
+        });
+
+        it('非字符串或空串返回空串', function() {
+            [undefined, null, 123, {}, '', '   '].forEach((value) => {
+                expect(extractor.extractFromTarget(value)).to.equal('');
+            });
+        });
+    });
+
+    describe('extractWhereCondition()', function() {
+        it('抽取 WHERE 到 ORDER BY 之间的条件', function() {
+            expect(extractor.extractWhereCondition("SELECT * FROM tbl WHERE a=1 AND b='x' ORDER BY id"))
+                .to.equal("a=1 AND b='x'");
+        });
+
+        it('抽取到语句结尾并去掉结尾分号', function() {
+            expect(extractor.extractWhereCondition('SELECT * FROM tbl WHERE a=1;')).to.equal('a=1');
+            expect(extractor.extractWhereCondition('SELECT * FROM tbl WHERE a=1 ;   ')).to.equal('a=1');
+            expect(extractor.extractWhereCondition('SELECT * FROM tbl WHERE a=1')).to.equal('a=1');
+        });
+
+        it('在 GROUP BY/HAVING/ORDER BY 之前结束，兼容跨行关键字与大小写', function() {
+            expect(extractor.extractWhereCondition('select * from tbl where a=1 GROUP BY a HAVING COUNT(*)>1 ORDER BY a'))
+                .to.equal('a=1');
+            expect(extractor.extractWhereCondition('SELECT * FROM tbl\nWHERE a=1\nGROUP\nBY a')).to.equal('a=1');
+            expect(extractor.extractWhereCondition('SELECT * FROM tbl WHERE a=1\nORDER\nBY a')).to.equal('a=1');
+        });
+
+        it('子查询中的 WHERE/ORDER BY 属于条件内部，不会被截断', function() {
+            expect(extractor.extractWhereCondition('SELECT * FROM tbl WHERE id IN (SELECT id FROM det WHERE qty>0 ORDER BY id) ORDER BY id'))
+                .to.equal('id IN (SELECT id FROM det WHERE qty>0 ORDER BY id)');
+        });
+
+        it('字符串常量、带引号标识符与注释中的关键字不参与截断', function() {
+            expect(extractor.extractWhereCondition("SELECT * FROM tbl WHERE note='where order by' /* order by */ AND flag=1 ORDER BY id"))
+                .to.equal("note='where order by' /* order by */ AND flag=1");
+            expect(extractor.extractWhereCondition("SELECT * FROM tbl WHERE note='it''s where' ORDER BY id"))
+                .to.equal("note='it''s where'");
+            expect(extractor.extractWhereCondition('SELECT [where] FROM tbl')).to.equal('');
+            expect(extractor.extractWhereCondition('SELECT * FROM tbl -- where\nORDER BY id')).to.equal('');
+        });
+
+        it('WHERE 条件末尾的单行注释在 ORDER BY 之前被保留，且不吞掉后续子句', function() {
+            expect(extractor.extractWhereCondition('SELECT * FROM tbl WHERE a=1 -- keep\nORDER BY b'))
+                .to.equal('a=1 -- keep');
+        });
+
+        it('没有 WHERE 或 WHERE 只在子查询中时返回空串', function() {
+            expect(extractor.extractWhereCondition('SELECT * FROM tbl ORDER BY id')).to.equal('');
+            expect(extractor.extractWhereCondition('SELECT (SELECT x FROM d WHERE y=1) AS c FROM tbl')).to.equal('');
+            expect(extractor.extractWhereCondition('SELECT * FROM tbl WHERE')).to.equal('');
+        });
+
+        it('UNION 分支只取第一个分支的条件', function() {
+            expect(extractor.extractWhereCondition('SELECT * FROM a WHERE x=1 UNION SELECT * FROM b WHERE y=2'))
+                .to.equal('x=1');
+            expect(extractor.extractWhereCondition('SELECT * FROM a WHERE x=1 UNION ALL SELECT * FROM b'))
+                .to.equal('x=1');
+        });
+
+        it('MS Access 的 WITH OWNERACCESS OPTION 作为语句结尾边界', function() {
+            expect(extractor.extractWhereCondition('SELECT * FROM tbl WHERE a=1 WITH OWNERACCESS OPTION;'))
+                .to.equal('a=1');
+        });
+
+        it('非字符串或空串返回空串', function() {
+            [undefined, null, 123, {}, '', '   '].forEach((value) => {
+                expect(extractor.extractWhereCondition(value)).to.equal('');
+            });
+        });
+    });
+
+    describe('extractOrderBy()', function() {
+        it('抽取 ORDER BY 后的排序文本', function() {
+            expect(extractor.extractOrderBy('SELECT * FROM tbl WHERE a=1 ORDER BY a, b DESC'))
+                .to.equal('a, b DESC');
+            expect(extractor.extractOrderBy('select * from tbl order by [billID] desc'))
+                .to.equal('[billID] desc');
+        });
+
+        it('兼容跨行关键字并去掉结尾分号与空白', function() {
+            expect(extractor.extractOrderBy('SELECT * FROM tbl\nORDER\nBY a DESC;'))
+                .to.equal('a DESC');
+            expect(extractor.extractOrderBy('SELECT * FROM tbl ORDER BY a;   '))
+                .to.equal('a');
+        });
+
+        it('没有 ORDER BY 或只在子查询/字符串/注释/标识符中时返回空串', function() {
+            expect(extractor.extractOrderBy('SELECT * FROM tbl WHERE a=1')).to.equal('');
+            expect(extractor.extractOrderBy('SELECT * FROM (SELECT * FROM d ORDER BY id) AS t')).to.equal('');
+            expect(extractor.extractOrderBy("SELECT [order by] FROM tbl WHERE note='order by'")).to.equal('');
+            expect(extractor.extractOrderBy('SELECT * FROM tbl /* order by x */')).to.equal('');
+            expect(extractor.extractOrderBy('SELECT * FROM tbl ORDER BY')).to.equal('');
+        });
+
+        it('UNION 与 WITH OWNERACCESS OPTION 之前结束', function() {
+            expect(extractor.extractOrderBy('SELECT * FROM a ORDER BY x UNION SELECT * FROM b ORDER BY y'))
+                .to.equal('x');
+            expect(extractor.extractOrderBy('SELECT * FROM tbl ORDER BY a DESC WITH OWNERACCESS OPTION;'))
+                .to.equal('a DESC');
+        });
+
+        it('非字符串或空串返回空串', function() {
+            [undefined, null, 123, {}, '', '   '].forEach((value) => {
+                expect(extractor.extractOrderBy(value)).to.equal('');
+            });
+        });
+    });
+
+    describe('extractSQLClauses()', function() {
+        it('一次性抽取 FROM 数据视图名、WHERE 条件与 ORDER BY 排序文本', function() {
+            const sql = `SELECT [客户] AS c FROM Qry_Bill AS b
+                WHERE b.billDate >= #2026-01-01# AND b.remark <> 'order by'
+                ORDER BY b.billID DESC;`;
+
+            expect(extractor.extractSQLClauses(sql)).to.deep.equal({
+                fromTarget: 'Qry_Bill',
+                whereCondition: "b.billDate >= #2026-01-01# AND b.remark <> 'order by'",
+                orderBy: 'b.billID DESC'
+            });
+        });
+
+        it('各子句缺失或入参非法时返回空串', function() {
+            expect(extractor.extractSQLClauses('SELECT 1')).to.deep.equal({
+                fromTarget: '', whereCondition: '', orderBy: ''
+            });
+            [undefined, null, 123, '', '   '].forEach((value) => {
+                expect(extractor.extractSQLClauses(value)).to.deep.equal({
+                    fromTarget: '', whereCondition: '', orderBy: ''
+                });
+            });
+        });
+    });
+
+    describe('hasTopLevelKeyword()', function() {
+        it('识别顶层的带空格关键字，忽略子查询中的', function() {
+            const sql = 'SELECT a FROM v WHERE a=1 GROUP BY a';
+            const mask = extractor.buildSQLCodeMask(sql);
+            expect(extractor.hasTopLevelKeyword(mask, 'GROUP BY')).to.equal(true);
+            expect(extractor.hasTopLevelKeyword(mask, 'group by')).to.equal(true);
+            expect(extractor.hasTopLevelKeyword(mask, 'HAVING')).to.equal(false);
+
+            const nested = extractor.buildSQLCodeMask('SELECT (SELECT a FROM d GROUP BY a) AS c FROM v');
+            expect(extractor.hasTopLevelKeyword(nested, 'GROUP BY')).to.equal(false);
+        });
+
+        it('字符串、注释与带引号标识符中的关键字不算', function() {
+            const mask = extractor.buildSQLCodeMask("SELECT [PIVOT] FROM v WHERE note='TRANSFORM' -- PIVOT\n");
+            expect(extractor.hasTopLevelKeyword(mask, 'TRANSFORM')).to.equal(false);
+            expect(extractor.hasTopLevelKeyword(mask, 'PIVOT')).to.equal(false);
+        });
+
+        it('非字符串或空关键字返回false', function() {
+            expect(extractor.hasTopLevelKeyword('', 'GROUP BY')).to.equal(false);
+            expect(extractor.hasTopLevelKeyword(null, 'GROUP BY')).to.equal(false);
+            expect(extractor.hasTopLevelKeyword('SELECT 1', '')).to.equal(false);
+            expect(extractor.hasTopLevelKeyword('SELECT 1', null)).to.equal(false);
+        });
+    });
+
+    describe('isSingleFromTarget()', function() {
+        it('单一数据视图（含别名、schema、注释、结尾分号）返回true', function() {
+            const cases = [
+                'SELECT * FROM Qry_View',
+                'SELECT * FROM [dbo].[Qry_View] AS v WHERE x=1',
+                'SELECT * FROM Qry_View v ORDER BY id',
+                'SELECT * FROM -- c\nQry_View /* d */ WHERE 1=1;',
+                'SELECT * FROM [Qry View] AS [v] WHERE v.x=1',
+                'SELECT * FROM Qry_View GROUP BY id'
+            ];
+            cases.forEach((sql) => {
+                expect(extractor.isSingleFromTarget(sql)).to.equal(true, sql);
+            });
+        });
+
+        it('多表连接、逗号多表、FROM子查询与无FROM返回false', function() {
+            const cases = [
+                'SELECT * FROM Qry_View AS v INNER JOIN other AS o ON o.id=v.id',
+                'SELECT * FROM Qry_View LEFT JOIN other ON other.id=Qry_View.id',
+                'SELECT * FROM Qry_View CROSS JOIN other',
+                'SELECT * FROM Qry_View, other',
+                'SELECT * FROM (SELECT * FROM innerView) AS t',
+                'SELECT 1',
+                undefined,
+                ''
+            ];
+            cases.forEach((sql) => {
+                expect(extractor.isSingleFromTarget(sql)).to.equal(false, String(sql));
+            });
+        });
+    });
+
+    describe('getSQLBodyEnd()', function() {
+        it('跳过结尾空白并落在结尾分号之前', function() {
+            expect(extractor.getSQLBodyEnd('SELECT * FROM tbl')).to.equal(17);
+            expect(extractor.getSQLBodyEnd('SELECT * FROM tbl   ')).to.equal(17);
+            expect(extractor.getSQLBodyEnd('SELECT * FROM tbl;')).to.equal(17);
+            expect(extractor.getSQLBodyEnd('SELECT * FROM tbl ;  ')).to.equal(17);
+            expect(extractor.getSQLBodyEnd('')).to.equal(0);
+            expect(extractor.getSQLBodyEnd(null)).to.equal(0);
+        });
+    });
+
+    describe('extractWhereDateRanges', () => {
+        const configFields = [
+            { FieldName: '购进日期', DefinedTitle: '购进日期' },
+            { FieldName: '入库时间', DefinedTitle: '入库日期' },
+        ];
+
+        it('>= 与 < 组成的区间换算为闭区间文案，并按 DefinedTitle 展示', () => {
+            const sql = 'SELECT [单据号] FROM [Qry_A] WHERE [购进日期]>=#2026-01-01# AND [购进日期]<#2027-01-01# ORDER BY [购进日期] DESC';
+            expect(extractor.extractWhereDateRanges(sql, configFields)).to.deep.equal(['**购进日期** 2026-01-01 至 2026-12-31']);
+        });
+
+        it('支持 BETWEEN、反向比较与单引号 ISO 日期', () => {
+            expect(extractor.extractWhereDateRanges('SELECT a FROM t WHERE [购进日期] BETWEEN #2026-01-01# AND #2026-01-31#', configFields))
+                .to.deep.equal(['**购进日期** 2026-01-01 至 2026-01-31']);
+            expect(extractor.extractWhereDateRanges('SELECT a FROM t WHERE #2026-06-01# <= [入库时间]', configFields))
+                .to.deep.equal(['**入库日期** >= 2026-06-01']);
+            expect(extractor.extractWhereDateRanges("SELECT a FROM t WHERE [入库时间] >= '2026-02-01' AND [入库时间] < '2026-03-01'", configFields))
+                .to.deep.equal(['**入库日期** 2026-02-01 至 2026-02-28']);
+        });
+
+        it('多个日期字段各自成条，ORDER BY/GROUP BY 不参与提取', () => {
+            const sql = 'SELECT a FROM t WHERE [购进日期] >= #2026-01-01# AND [入库时间] <= #2026-06-30# GROUP BY [客户] ORDER BY [购进日期]';
+            expect(extractor.extractWhereDateRanges(sql, configFields)).to.deep.equal([
+                '**购进日期** >= 2026-01-01',
+                '**入库日期** <= 2026-06-30',
+            ]);
+            expect(extractor.extractWhereDateRanges('SELECT a FROM t GROUP BY a ORDER BY [购进日期] >= #2026-01-01#', configFields))
+                .to.deep.equal([]);
+        });
+
+        it('WHERE 不含日期条件时返回空数组', () => {
+            expect(extractor.extractWhereDateRanges("SELECT a FROM t WHERE [单据状态]=3 AND [仓库]='总仓'", configFields)).to.deep.equal([]);
+            expect(extractor.extractWhereDateRanges('SELECT a FROM t', configFields)).to.deep.equal([]);
+            expect(extractor.extractWhereDateRanges('', configFields)).to.deep.equal([]);
+        });
+
+        it('兼容注释、双引号/反引号标识符与单引号 BETWEEN', () => {
+            expect(extractor.extractWhereDateRanges('SELECT a FROM t WHERE /* order by ignore */ [购进日期] >= #2026-01-01#', configFields))
+                .to.deep.equal(['**购进日期** >= 2026-01-01']);
+            expect(extractor.extractWhereDateRanges('SELECT a FROM t -- group by ignore\nWHERE [购进日期] <= #2026-12-31#', configFields))
+                .to.deep.equal(['**购进日期** <= 2026-12-31']);
+            expect(extractor.extractWhereDateRanges('SELECT a FROM t /* where x=1 */ WHERE [购进日期] = #2026-05-01#', configFields))
+                .to.deep.equal(['**购进日期** = 2026-05-01']);
+            expect(extractor.extractWhereDateRanges('SELECT a FROM t WHERE c."购进日期" <= \'2026-06-30\'', configFields))
+                .to.deep.equal(['**购进日期** <= 2026-06-30']);
+            expect(extractor.extractWhereDateRanges('SELECT a FROM t WHERE `入库时间` BETWEEN \'2026-02-01\' AND \'2026-02-28\'', configFields))
+                .to.deep.equal(['**入库日期** 2026-02-01 至 2026-02-28']);
+        });
+    });
+});

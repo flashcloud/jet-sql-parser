@@ -1,0 +1,51 @@
+{
+  "name": "jet-sql-parser",
+  "version": "1.0.0",
+  "description": "MS Access 风格 SQL 子句抽取工具：零依赖从 SELECT 语句中抽取 FROM 数据视图名、顶层 WHERE 条件、ORDER BY 排序文本与 WHERE 日期范围文案",
+  "keywords": [
+    "sql",
+    "sql-parser",
+    "clause",
+    "extractor",
+    "ms-access",
+    "from",
+    "where",
+    "order-by",
+    "date-range"
+  ],
+  "main": "index.js",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "require": "./index.js",
+      "default": "./index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "lib/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "mocha",
+    "prepublishOnly": "npm test",
+    "pack:check": "npm pack --dry-run"
+  },
+  "engines": {
+    "node": ">=14"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "author": "sungole.inc",
+  "license": "MIT",
+  "devDependencies": {
+    "chai": "^6.2.2",
+    "mocha": "^11.7.5"
+  }
+}
