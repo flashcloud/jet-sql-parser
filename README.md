@@ -1,2 +1,233 @@
 # jet-sql-parser
-MS Access 风格 SQL 子句抽取工具
+
+[![npm version](https://img.shields.io/npm/v/jet-sql-parser.svg)](https://www.npmjs.com/package/jet-sql-parser)
+[![npm downloads](https://img.shields.io/npm/dm/jet-sql-parser.svg)](https://www.npmjs.com/package/jet-sql-parser)
+[![license](https://img.shields.io/npm/l/jet-sql-parser.svg)](./LICENSE)
+[![node](https://img.shields.io/node/v/jet-sql-parser.svg)](./package.json)
+
+> 从一条 `SELECT` 语句中稳健地切出 `FROM` / `WHERE` / `ORDER BY`，专治 MS Access 风格 SQL。
+
+**jet-sql-parser** 是一个零依赖、不构建 AST 的轻量 SQL 子句抽取工具。它不校验语法、不重写 SQL，只负责把一条查询里你会用到的片段原样切出来，并且保证**不会被子查询、字符串常量、注释、带引号的标识符误导**。
+
+```js
+const { extractSQLClauses } = require('jet-sql-parser');
+
+extractSQLClauses(`
+  SELECT [客户] AS c FROM Qry_Bill AS b
+  WHERE b.billDate >= #2026-01-01# AND b.remark <> 'order by'
+  ORDER BY b.billID DESC;
+`);
+// {
+//   fromTarget: 'Qry_Bill',
+//   whereCondition: "b.billDate >= #2026-01-01# AND b.remark <> 'order by'",
+//   orderBy: 'b.billID DESC'
+// }
+```
+
+## 特性
+
+- **只认顶层关键字**：括号内的子查询、`-- 注释`、`/* 注释 */`、`'字符串'`、`[方括号]`、`"双引号"`、`` `反引号` `` 里的同名关键字（如 `'where'`、`[order by]`）不会被误判成子句起点。
+- **MS Access 友好**：支持 `[dbo].[视图名]`、`[a]]b]`、`#yyyy-mm-dd#` 日期常量、`WITH OWNERACCESS OPTION` 结尾子句、`TOP n` 等 Access 写法。
+- **子查询递归解包**：`FROM (SELECT ... FROM 内层视图) AS t` 会递归取到最内层数据视图名，支持多层嵌套与 `FROM ((SELECT ...))`。
+- **日期范围语义化**：`extractWhereDateRanges()` 把 `WHERE` 里的日期条件聚合成可直接展示的文案，如 `**购进日期** 2026-01-01 至 2026-12-31`。
+- **不会抛异常**：任何非法入参（`undefined` / `null` / 非字符串 / 空串）统一返回空值。
+- **零运行时依赖**，自带 TypeScript 类型声明，CommonJS 与 ESM 均可用。
+
+## 为什么不用完整 SQL 解析器
+
+像 `node-sql-parser`、`sql-parser-cst` 这类解析器功能强大，但没有 MS Access 方言，面对 `[方括号标识符]`、`#日期#`、`IIf()`、`Nz()`、`DLookup()` 等 Access 特有语法时容易整条解析失败——而一旦抛错，连 `FROM` 里的表名都拿不到。jet-sql-parser 基于**等长掩码 + 顶层扫描**实现，对残缺语句、非常规写法的容忍度更高，适合"日志要表名、分页要判断是否单表、展示要 WHERE 摘要"这类只需要局部结构信息的场景。
+
+## 安装
+
+```bash
+npm install jet-sql-parser
+```
+
+支持 Node.js `>= 14`，CommonJS 场景直接 `require`：
+
+```js
+const parser = require('jet-sql-parser');
+const { extractSQLClauses, extractFromTarget } = parser;
+```
+
+ESM 场景可命名导入（`index.d.ts` 随包提供）：
+
+```ts
+import { extractSQLClauses, type SQLClauses } from 'jet-sql-parser';
+```
+
+## 目录
+
+- [快速上手](#快速上手)
+- [API 参考](#api-参考)
+- [日期范围文案规则](#日期范围文案规则)
+- [抽取语义与边界](#抽取语义与边界)
+- [容错约定](#容错约定)
+- [本地开发与发布](#本地开发与发布)
+
+## 快速上手
+
+```js
+const {
+  extractSQLClauses,
+  extractFromTarget,
+  extractWhereCondition,
+  extractOrderBy,
+  isSingleFromTarget,
+  extractWhereDateRanges,
+} = require('jet-sql-parser');
+
+// 1. 一次拿全三项子句
+extractSQLClauses('SELECT a FROM Qry_View WHERE a=1 GROUP BY a ORDER BY a;');
+// { fromTarget: 'Qry_View', whereCondition: 'a=1', orderBy: 'a' }
+
+// 2. 只要表名（FROM 后是子查询会递归取到最内层视图）
+extractFromTarget('SELECT * FROM (SELECT * FROM [dbo].[Qry_View]) AS t');
+// '[dbo].[Qry_View]'
+
+// 3. 子查询里的 WHERE / ORDER BY 不会截断外层条件
+extractWhereCondition('SELECT * FROM tbl WHERE id IN (SELECT id FROM det WHERE qty>0 ORDER BY id) ORDER BY id');
+// 'id IN (SELECT id FROM det WHERE qty>0 ORDER BY id)'
+
+// 4. 排序文本（去掉结尾分号）
+extractOrderBy('SELECT * FROM tbl WHERE a=1 ORDER BY a, b DESC;');
+// 'a, b DESC'
+
+// 5. 判断顶层 FROM 是否只有一个数据视图（可用于判断能否按源表分页）
+isSingleFromTarget('SELECT * FROM [dbo].[Qry_View] AS v WHERE v.x=1');              // true
+isSingleFromTarget('SELECT * FROM Qry_View v INNER JOIN other o ON o.id=v.id');    // false
+
+// 6. WHERE 中的日期条件 → 易读文案（可用于回答结论）
+extractWhereDateRanges(
+  'SELECT a FROM t WHERE [购进日期]>=#2026-01-01# AND [购进日期]<#2027-01-01#',
+  [{ FieldName: '购进日期', DefinedTitle: '购进日期' }]
+);
+// ['**购进日期** 2026-01-01 至 2026-12-31']
+```
+
+## API 参考
+
+### 面向业务：直接传入原始 SQL
+
+| 函数 | 签名 | 返回 | 说明 |
+| --- | --- | --- | --- |
+| `extractSQLClauses` | `(sql: string) => { fromTarget, whereCondition, orderBy }` | `SQLClauses` | 一次性抽取三项子句，缺失部分为空串 |
+| `extractFromTarget` | `(sql: string) => string` | `string` | `FROM` 后紧跟着的数据视图名称；保留 `[]` / `""` / `` ` `` 与 schema 前缀（如 `[dbo].[Qry_View]`）；`FROM` 后是子查询时递归取其 `FROM`；`UNION` 取第一个分支 |
+| `extractWhereCondition` | `(sql: string) => string` | `string` | 顶层 `WHERE` 条件文本（不含 `WHERE` 关键字与结尾分号），到下一个顶层子句或语句结尾为止 |
+| `extractOrderBy` | `(sql: string) => string` | `string` | 顶层 `ORDER BY` 排序文本（不含 `ORDER BY` 关键字与结尾分号），到顶层 `UNION` / `WITH OWNERACCESS OPTION` 或语句结尾为止 |
+| `isSingleFromTarget` | `(sql: string) => boolean` | `boolean` | 顶层 `FROM` 是否只有一个数据视图；多表 `JOIN`、逗号连接多表、`FROM` 子查询、无 `FROM` 时返回 `false` |
+| `extractWhereDateRanges` | `(sql: string, fields?: QueryField[]) => string[]` | `string[]` | 提取顶层 `WHERE` 中的日期条件，按字段聚合为易读文案；无日期条件返回 `[]` |
+| `unquoteIdent` | `(value: string) => string` | `string` | 去掉标识符首尾各一个 `[` `]` / `"` / `` ` ``（仅最外层，不拆点号分段，如 `'[dbo].[销售 视图]'` → `'dbo].[销售 视图'`） |
+
+### 面向底层：掩码串与子句定位
+
+以下函数接收的是**掩码串**（由 `buildSQLCodeMask` 生成），便于在已屏蔽噪声的文本上做多次定位：
+
+```js
+const mask = buildSQLCodeMask("SELECT [where] FROM t WHERE note='order by'");
+// "SELECT         FROM t WHERE note=          "
+
+hasTopLevelKeyword(mask, 'ORDER BY');   // false（在字符串里）
+hasTopLevelKeyword(mask, 'WHERE');      // true
+findTopLevelSQLClauses(mask);
+// [
+//   { keyword: 'SELECT', index: 0,  length: 6 },
+//   { keyword: 'FROM',   index: 15, length: 4 },
+//   { keyword: 'WHERE',  index: 22, length: 5 }
+// ]
+```
+
+| 函数 | 签名 | 返回 | 说明 |
+| --- | --- | --- | --- |
+| `buildSQLCodeMask` | `(sql: string) => string` | `string` | 生成与原文**等长**的掩码串：注释、字符串常量、带引号标识符的内容替换为空格，仅保留换行与语句结构，便于用下标回切原文 |
+| `findTopLevelSQLClauses` | `(codeMask: string) => SQLClause[]` | `SQLClause[]` | 顶层子句的位置列表；`keyword` 统一大写、空白归一化为单个空格（如 `GROUP BY`），`index` / `length` 对应原始 SQL |
+| `hasTopLevelKeyword` | `(codeMask: string, word: string) => boolean` | `boolean` | 顶层是否存在指定关键字；大小写不敏感，支持带空格关键字（如 `'GROUP BY'`） |
+| `getSQLBodyEnd` | `(sql: string) => number` | `number` | SQL 正文结束下标：跳过结尾空白并落在结尾分号**之前**，用于安全追加子句（见下例） |
+
+```js
+const sql = 'SELECT * FROM tbl ;  ';
+sql.slice(0, getSQLBodyEnd(sql)) + ' ORDER BY id'; // 'SELECT * FROM tbl ORDER BY id'
+```
+
+### 顶层子句关键字
+
+`findTopLevelSQLClauses` 能识别：`SELECT`、`FROM`、`WHERE`、`GROUP BY`、`ORDER BY`、`HAVING`、`UNION`、`WITH OWNERACCESS`、`WITH OWNERACCESS OPTION`。关键字允许跨行（如 `GROUP\nBY`）。
+
+`WHERE` 的结束边界：`GROUP BY` / `HAVING` / `ORDER BY` / `UNION` / `WITH OWNERACCESS( OPTION)`。
+`ORDER BY` 的结束边界：`UNION` / `WITH OWNERACCESS( OPTION)`。
+
+## 日期范围文案规则
+
+`extractWhereDateRanges(sql, fields?)` 只读取**顶层 `WHERE`** 文本，然后从三类写法中提取日期条件：
+
+| 写法 | 示例 |
+| --- | --- |
+| `BETWEEN ... AND ...` | `[购进日期] BETWEEN #2026-01-01# AND #2026-01-31#` |
+| 正向比较 | `[购进日期] >= #2026-01-01#`、`c."购进日期" <= '2026-06-30'`、`` `入库时间` <> #2026-05-01# `` |
+| 反向比较（自动对调操作符） | `#2026-06-01# <= [入库时间]` → 视作 `[入库时间] >= 2026-06-01` |
+
+- **日期常量**：Access 风格 `#...#`，内部支持 `yyyy-mm-dd`、`yyyy/m/d`、`yyyy年m月d日`，可带时间（`#2026-01-01 08:30#`）；单引号形式仅识别 ISO 日期 `'YYYY-MM-DD[ HH:MM[:SS]]'`。非法日期（如 `#2026-02-31#`）会被忽略。
+- **字段名解析**：`[表].[字段]`、`"表"."字段"`、`c.字段` 均取最后一段的真实字段名；再通过 `fields` 参数把 `FieldName` 映射为 `DefinedTitle` 展示（大小写不敏感），映射不到时直接显示字段原名。
+- **文案格式**：字段标题加粗前缀（`**标题** `），同一字段的多个运算符逗号连接（`，`）。
+
+| 条件 | 输出 |
+| --- | --- |
+| `[购进日期]>=#2026-01-01# AND [购进日期]<#2027-01-01#` | `**购进日期** 2026-01-01 至 2026-12-31` |
+| `[购进日期] BETWEEN #2026-01-01# AND #2026-01-31#` | `**购进日期** 2026-01-01 至 2026-01-31` |
+| `[购进日期] > #2026-01-01# AND [购进日期] <= #2026-03-31#` | `**购进日期** 2026-01-02 至 2026-03-31` |
+| `[入库时间] > #2026-01-01 08:30# AND [入库时间] < #2026-01-02 18:00#` | `**入库日期** > 2026-01-01 08:30 且 < 2026-01-02 18:00` |
+| `[购进日期] = #2026-05-01#` | `**购进日期** = 2026-05-01` |
+| `[购进日期] <> #2026-05-01#` | `**购进日期** ≠ 2026-05-01` |
+| `#2026-06-01# <= [入库时间]` | `**入库日期** >= 2026-06-01` |
+| `[购进日期] >= #2026-01-01# AND [入库时间] <= #2026-06-30#` | `['**购进日期** >= 2026-01-01', '**入库日期** <= 2026-06-30']` |
+
+- **纯日期严格不等号换算为闭区间**：`> #a#` 等价于 `>= a+1 天`，`< #b#` 等价于 `<= b-1 天`（Access 日期列不含时间时的常见写法）。日期带时间部分（且非 `00:00:00`）时不做换算，直接输出 `> 2026-01-01 08:30 且 < 2026-01-02 18:00` 这类精确比较；`00:00:00` 视作纯日期。
+- 同一字段多次出现时：区间取最紧的上下界（`>=` 与 `>` 同值时优先闭区间），`=` 与 `<>` 值去重后并列展示。
+
+## 抽取语义与边界
+
+- **顶层判定**：`findTopLevelSQLClauses` 依据括号层级过滤，子查询内的关键字不参与定位；`FROM` 后是括号时由 `extractSubqueryFromTarget` 剥离括号递归抽取。
+- **引号转义**：`'it''s'`、`[a]]b]`、`"a""b"` 这类重复引号转义可正确闭合；引号未闭合视为无法识别，相关抽取返回空串。
+- **保留字防呆**：未加引号时 `SELECT` / `FROM` / `WHERE` / `JOIN` 等保留字不会被当成数据视图名，`SELECT * FROM WHERE x=1` 返回 `''`；带引号的 `[from]` 则是合法标识符。
+- **注释与别名**：数据视图名前后可带 `-- ...`、`/* ... */` 注释；支持 `AS` 与省略 `AS` 的别名、schema 点号分隔（`dbo.Qry_View`、`[dbo].[Qry_View]`）。
+- **`UNION`**：`FROM`、`WHERE`、`ORDER BY` 均只取第一个分支。
+- **不支持 / 返回空串的场景**：`FROM` 后是子查询但没有 `FROM`、括号或引号未闭合、缺少表名、`FROM` 后直接是多表 `JOIN`（`extractFromTarget` 仍返回第一个表名，但 `isSingleFromTarget` 返回 `false`）。本库不做语法校验，不保证对任意方言成立。
+
+## 容错约定
+
+以下规则适用于全部 API，**任何入参都不会让库抛异常**：
+
+| 入参 | 行为 |
+| --- | --- |
+| `undefined` / `null` / 数字 / 对象 / `''` / 纯空白 | `extract*` 返回 `''`、`extractWhereDateRanges` 返回 `[]`、`extractSQLClauses` 返回三项均空的对象、`isSingleFromTarget` / `hasTopLevelKeyword` 返回 `false`、`getSQLBodyEnd` 返回 `0` |
+| `buildSQLCodeMask` 收到纯空白串 | 返回等长的空白串（不是 `''`） |
+| `findTopLevelSQLClauses` 收到 `''` / `null` | 返回 `[]` |
+| `extractWhereDateRanges` 的 `fields` 为空或非数组 | 直接以 SQL 中的字段原名展示 |
+| `unquoteIdent` 收到非字符串 | 返回 `''` |
+
+## 本地开发与发布
+
+```bash
+npm install          # 安装 mocha + chai（仅开发期依赖）
+npm test             # 运行 62 个单元用例
+npm run pack:check   # 预览将发布到 npm 的文件清单（files 白名单）
+```
+
+发布到 npmjs.org：
+
+```bash
+npm login                      # 登录 npm 账号
+npm whoami                     # 确认当前身份
+npm publish                    # prepublishOnly 会先执行 npm test
+npm version patch && npm publish   # 后续发版
+```
+
+补充信息（首次发布后可选）：
+
+```bash
+npm view jet-sql-parser        # 检查包名是否已被占用 / 查看已发布版本
+```
+
+## License
+
+[MIT](./LICENSE) © sungole.inc

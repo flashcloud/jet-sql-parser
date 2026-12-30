@@ -47,5 +47,13 @@
   "devDependencies": {
     "chai": "^6.2.2",
     "mocha": "^11.7.5"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/flashcloud/jet-sql-parser.git"
+  },
+  "homepage": "https://github.com/flashcloud/jet-sql-parser#readme",
+  "bugs": {
+    "url": "https://github.com/flashcloud/jet-sql-parser/issues"
   }
 }
