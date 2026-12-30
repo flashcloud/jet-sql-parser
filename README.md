@@ -30,6 +30,8 @@ extractSQLClauses(`
 - **MS Access 友好**：支持 `[dbo].[视图名]`、`[a]]b]`、`#yyyy-mm-dd#` 日期常量、`WITH OWNERACCESS OPTION` 结尾子句、`TOP n` 等 Access 写法。
 - **子查询递归解包**：`FROM (SELECT ... FROM 内层视图) AS t` 会递归取到最内层数据视图名，支持多层嵌套与 `FROM ((SELECT ...))`。
 - **日期范围语义化**：`extractWhereDateRanges()` 把 `WHERE` 里的日期条件聚合成可直接展示的文案，如 `**购进日期** 2026-01-01 至 2026-12-31`。
+- **日期谓词结构化**：`extractWhereDatePredicates()` 按出现顺序逐条返回 `WHERE` 中未归并的日期谓词 `{ field, op, value }`，不聚合、不换算、不去重，适合逐条比对与校验。
+- **等值/模糊谓词结构化**：`extractWhereMatchPredicates()` 按出现顺序逐条返回 `WHERE` 中 `[字段] LIKE /= 字面量` 的匹配谓词 `{ field, key, op, value }`，适合校验同一字段是否被写入多个不同条件值。
 - **不会抛异常**：任何非法入参（`undefined` / `null` / 非字符串 / 空串）统一返回空值。
 - **零运行时依赖**，自带 TypeScript 类型声明，CommonJS 与 ESM 均可用。
 
@@ -61,6 +63,8 @@ import { extractSQLClauses, type SQLClauses } from 'jet-sql-parser';
 - [快速上手](#快速上手)
 - [API 参考](#api-参考)
 - [日期范围文案规则](#日期范围文案规则)
+- [日期谓词列表](#日期谓词列表)
+- [等值与模糊谓词列表](#等值与模糊谓词列表)
 - [抽取语义与边界](#抽取语义与边界)
 - [容错约定](#容错约定)
 - [本地开发与发布](#本地开发与发布)
@@ -75,6 +79,8 @@ const {
   extractOrderBy,
   isSingleFromTarget,
   extractWhereDateRanges,
+  extractWhereDatePredicates,
+  extractWhereMatchPredicates,
 } = require('jet-sql-parser');
 
 // 1. 一次拿全三项子句
@@ -103,6 +109,25 @@ extractWhereDateRanges(
   [{ FieldName: '购进日期', DefinedTitle: '购进日期' }]
 );
 // ['**购进日期** 2026-01-01 至 2026-12-31']
+
+// 7. WHERE 中的日期条件 → 未归并的原始谓词列表（可用于逐条比对/校验）
+extractWhereDatePredicates(
+  'SELECT a FROM t WHERE [开单时间]>=#2025-05-01# AND [开单时间]<#2025-06-01# AND [单据状态]=3'
+);
+// [
+//   { field: '开单时间', op: '>=', value: '2025-05-01' },
+//   { field: '开单时间', op: '<',  value: '2025-06-01' }
+// ]
+
+// 8. WHERE 中的等值/模糊条件 → 未归并的原始谓词列表（可用于校验同字段是否被写入多个不同值）
+extractWhereMatchPredicates(
+  "SELECT a FROM t WHERE [药品名称] LIKE '*阿莫*' AND [规格] = '0.25G' AND [数量] = 100 AND [生产日期] >= #2026-01-01#"
+);
+// [
+//   { field: '药品名称', key: '药品名称', op: 'like', value: '*阿莫*' },
+//   { field: '规格',     key: '规格',     op: '=',    value: '0.25g' },
+//   { field: '数量',     key: '数量',     op: '=',    value: '100' }
+// ]
 ```
 
 ## API 参考
@@ -117,6 +142,8 @@ extractWhereDateRanges(
 | `extractOrderBy` | `(sql: string) => string` | `string` | 顶层 `ORDER BY` 排序文本（不含 `ORDER BY` 关键字与结尾分号），到顶层 `UNION` / `WITH OWNERACCESS OPTION` 或语句结尾为止 |
 | `isSingleFromTarget` | `(sql: string) => boolean` | `boolean` | 顶层 `FROM` 是否只有一个数据视图；多表 `JOIN`、逗号连接多表、`FROM` 子查询、无 `FROM` 时返回 `false` |
 | `extractWhereDateRanges` | `(sql: string, fields?: QueryField[]) => string[]` | `string[]` | 提取顶层 `WHERE` 中的日期条件，按字段聚合为易读文案；无日期条件返回 `[]` |
+| `extractWhereDatePredicates` | `(sql: string) => WhereDatePredicate[]` | `WhereDatePredicate[]` | 提取顶层 `WHERE` 中的日期条件，按出现顺序逐条返回未归并的原始谓词 `{ field, op, value }`；无日期条件返回 `[]` |
+| `extractWhereMatchPredicates` | `(sql: string) => WhereMatchPredicate[]` | `WhereMatchPredicate[]` | 提取顶层 `WHERE` 中 `[字段] LIKE 字面量` / `[字段] = 字面量` 的等值或模糊条件，按出现顺序返回 `{ field, key, op, value }`；无匹配条件返回 `[]` |
 | `unquoteIdent` | `(value: string) => string` | `string` | 去掉标识符首尾各一个 `[` `]` / `"` / `` ` ``（仅最外层，不拆点号分段，如 `'[dbo].[销售 视图]'` → `'dbo].[销售 视图'`） |
 
 ### 面向底层：掩码串与子句定位
@@ -184,6 +211,87 @@ sql.slice(0, getSQLBodyEnd(sql)) + ' ORDER BY id'; // 'SELECT * FROM tbl ORDER B
 - **纯日期严格不等号换算为闭区间**：`> #a#` 等价于 `>= a+1 天`，`< #b#` 等价于 `<= b-1 天`（Access 日期列不含时间时的常见写法）。日期带时间部分（且非 `00:00:00`）时不做换算，直接输出 `> 2026-01-01 08:30 且 < 2026-01-02 18:00` 这类精确比较；`00:00:00` 视作纯日期。
 - 同一字段多次出现时：区间取最紧的上下界（`>=` 与 `>` 同值时优先闭区间），`=` 与 `<>` 值去重后并列展示。
 
+## 日期谓词列表
+
+`extractWhereDatePredicates(sql)` 与 `extractWhereDateRanges` 读取同一段**顶层 `WHERE`** 文本、使用同一套日期字面量与字段名解析规则，但返回的是**未归并的原始谓词列表**：每条日期条件按其在 `WHERE` 中出现的顺序单独成条，不做按字段聚合、不合并上下限、不把严格不等号换算为闭区间、不去重。适合“上一轮日期条件是否被保留”“新旧条件是否冲突”这类逐条比对场景。
+
+```js
+const { extractWhereDatePredicates } = require('jet-sql-parser');
+
+extractWhereDatePredicates(`
+  SELECT [单据编号], [开单时间] FROM [Qry_Data_采购明细]
+  WHERE [开单时间] >= #2025-05-01# AND [开单时间] < #2025-06-01#
+    AND [单据状态] = 3 ORDER BY [开单时间]
+`);
+// [
+//   { field: '开单时间', op: '>=', value: '2025-05-01' },
+//   { field: '开单时间', op: '<',  value: '2025-06-01' }
+// ]
+
+extractWhereDatePredicates(
+  'SELECT a FROM t WHERE [入库时间] BETWEEN #2026-01-01# AND #2026-01-31# AND [购进日期] = #2026-02-01#'
+);
+// [
+//   { field: '入库时间', op: 'between', value: '2026-01-01~2026-01-31' },
+//   { field: '购进日期', op: '=',       value: '2026-02-01' }
+// ]
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `field` | 去掉表前缀与 `[]` / `""` / `` ` `` 引号后的真实字段名，大小写保留原文（比对时建议统一转小写） |
+| `op` | 条件操作符原样保留：`>=`、`<=`、`>`、`<`、`=`、`<>`、`!=`（`!=` 不转 `<>`）；`BETWEEN` 统一为 `between`；反向比较的操作符对调（`#2026-06-01# <= [入库时间]` → `{ op: '>=' }`） |
+| `value` | 归一化后的日期文本：`YYYY-MM-DD` 或 `YYYY-MM-DD HH:MM[:SS]`（`00:00:00` 视作纯日期）；`between` 为 `起点~终点` |
+
+与 `extractWhereDateRanges` 的差异：
+
+| 场景 | `extractWhereDateRanges` | `extractWhereDatePredicates` |
+| --- | --- | --- |
+| `[购进日期]>=#2026-01-01# AND [购进日期]<#2027-01-01#` | `['**购进日期** 2026-01-01 至 2026-12-31']`（合并区间，`<` 换算为 `<=`） | 两条：`>= 2026-01-01`、`< 2027-01-01`（不换算、不合并） |
+| 同字段同一条件重复出现两次 | 去重后只出现一次 | 返回两条 |
+| `BETWEEN #a# AND #b#` | 拆成上下界后合并为文案 | 单条 `{ op: 'between', value: 'a~b' }` |
+| 返回值 | 展示用文案 `string[]` | 结构化 `{ field, op, value }[]` |
+
+使用边界：
+
+- **只读顶层 `WHERE` 区间**：从 `WHERE` 到下一个顶层子句（`GROUP BY` / `HAVING` / `ORDER BY` / `UNION` / `WITH OWNERACCESS OPTION`）或语句结尾为止；`SELECT` 列表、`ORDER BY`、注释、字符串常量中的日期样式文本不会被提取。
+- **不区分括号层级**：`WHERE` 区间内嵌套子查询（如 `WHERE id IN (SELECT ... WHERE [日期] >= #...#)`）中的日期条件也会被匹配到，与 `extractWhereDateRanges` 同口径。
+- **只识别两种写法**：`<字段引用> <op> <日期字面量>`（含反向 `<日期字面量> <op> <字段引用>`）与 `<字段引用> BETWEEN <日期字面量> AND <日期字面量>`。字段被函数包裹（如 `DateAdd('d',1,[日期])`）、字段参与运算（`[日期]+1 >= #...#`）、`IN (...)`、日期与日期直接比较等表达式不会被提取。
+- **日期字面量**：`#...#` 内支持 `yyyy-mm-dd`、`yyyy/m/d`、`yyyy年m月d日`，可带时间；单引号形式仅识别 ISO 风格日期 `'YYYY-MM-DD[ HH:MM[:SS]]'`。非法日期（如 `#2026-02-31#`）所在的整条谓词被忽略。
+- **不做等价归一化**：`>` 与 `>=`、`BETWEEN a AND b` 与 `>= a AND <= b` 仍是不同谓词；比对时请按 `field`（忽略大小写）+ `op` + `value` 精确匹配。
+- **容错**：非字符串、空串、无 `WHERE` 或无日期条件时返回 `[]`，不抛异常。
+
+## 等值与模糊谓词列表
+
+`extractWhereMatchPredicates(sql)` 读取同一段**顶层 `WHERE`** 文本，提取形如 `[字段] LIKE 字面量` 与 `[字段] = 字面量` 的等值或模糊匹配条件，按出现顺序逐条返回，不做合并与去重。适合“同一字段是否被写入多个不同值”“新旧条件是否冲突”这类逐条比对场景。
+
+```js
+const { extractWhereMatchPredicates } = require('jet-sql-parser');
+
+extractWhereMatchPredicates(
+  "SELECT * FROM [Qry_药品库存] WHERE [药品名称] LIKE '*阿莫*' AND [规格] = '0.25G' AND [数量] = 100 AND [生产日期] >= #2026-01-01#"
+);
+// [
+//   { field: '药品名称', key: '药品名称', op: 'like', value: '*阿莫*' },
+//   { field: '规格',     key: '规格',     op: '=',    value: '0.25g' },
+//   { field: '数量',     key: '数量',     op: '=',    value: '100' }
+// ]
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `field` | 方括号字段名（去掉首尾空白），大小写保留原文 |
+| `key` | `field` 的小写形式，便于按字段分组比对 |
+| `op` | 小写操作符：`like` 或 `=` |
+| `value` | 去首尾空白并转小写的字面量文本（单引号字符串、双引号字符串或整数/小数） |
+
+使用边界：
+
+- **只读顶层 `WHERE` 区间**：`SELECT` 列表、`ORDER BY` 中形如 `[字段] = 'x'` 的写法不会被提取；`WHERE` 区间内嵌套子查询中的匹配条件会被提取（与日期谓词同口径）。
+- **只识别两种写法**：`[字段] LIKE 字面量` 与 `[字段] = 字面量`。日期常量 `#...#`、非方括号字段（如 `规格 = '0.25g'`）、`<>` / `!=` / 比较运算符 / `IN` / `BETWEEN` / `NOT LIKE` 均不会被提取。
+- **字面量形态**：单引号字符串 `'...'`、双引号字符串 `"..."`、整数或小数 `-?\d+(\.\d+)?`。
+- **容错**：非字符串、空串、无 `WHERE` 或无匹配条件时返回 `[]`，不抛异常。
+
 ## 抽取语义与边界
 
 - **顶层判定**：`findTopLevelSQLClauses` 依据括号层级过滤，子查询内的关键字不参与定位；`FROM` 后是括号时由 `extractSubqueryFromTarget` 剥离括号递归抽取。
@@ -199,17 +307,19 @@ sql.slice(0, getSQLBodyEnd(sql)) + ' ORDER BY id'; // 'SELECT * FROM tbl ORDER B
 
 | 入参 | 行为 |
 | --- | --- |
-| `undefined` / `null` / 数字 / 对象 / `''` / 纯空白 | `extract*` 返回 `''`、`extractWhereDateRanges` 返回 `[]`、`extractSQLClauses` 返回三项均空的对象、`isSingleFromTarget` / `hasTopLevelKeyword` 返回 `false`、`getSQLBodyEnd` 返回 `0` |
+| `undefined` / `null` / 数字 / 对象 / `''` / 纯空白 | `extract*` 返回 `''`、`extractWhereDateRanges` / `extractWhereDatePredicates` / `extractWhereMatchPredicates` 返回 `[]`、`extractSQLClauses` 返回三项均空的对象、`isSingleFromTarget` / `hasTopLevelKeyword` 返回 `false`、`getSQLBodyEnd` 返回 `0` |
 | `buildSQLCodeMask` 收到纯空白串 | 返回等长的空白串（不是 `''`） |
 | `findTopLevelSQLClauses` 收到 `''` / `null` | 返回 `[]` |
 | `extractWhereDateRanges` 的 `fields` 为空或非数组 | 直接以 SQL 中的字段原名展示 |
+| `extractWhereDatePredicates` 的入参为空或 SQL 中无日期条件 | 返回 `[]` |
+| `extractWhereMatchPredicates` 的入参为空或 SQL 中无匹配条件 | 返回 `[]` |
 | `unquoteIdent` 收到非字符串 | 返回 `''` |
 
 ## 本地开发与发布
 
 ```bash
 npm install          # 安装 mocha + chai（仅开发期依赖）
-npm test             # 运行 62 个单元用例
+npm test             # 运行 73 个单元用例
 npm run pack:check   # 预览将发布到 npm 的文件清单（files 白名单）
 ```
 

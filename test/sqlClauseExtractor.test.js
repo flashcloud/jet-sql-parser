@@ -343,4 +343,112 @@ describe('sqlClauseExtractor MS Access SQL 子句抽取测试', function() {
                 .to.deep.equal(['**入库日期** 2026-02-01 至 2026-02-28']);
         });
     });
+
+    describe('extractWhereDatePredicates()', () => {
+        it('按 WHERE 中出现顺序逐条返回日期谓词，不合并区间、不做严格不等号换算、不去重', () => {
+            const sql = 'SELECT TOP 100 [单据编号] FROM [Qry_Data_采购明细] '
+                + 'WHERE [开单时间]>=#2025-05-01# AND [开单时间]<#2025-06-01# AND [单据状态]=3 '
+                + 'AND [开单时间]<#2025-06-01# ORDER BY [开单时间]';
+            expect(extractor.extractWhereDatePredicates(sql)).to.deep.equal([
+                { field: '开单时间', op: '>=', value: '2025-05-01' },
+                { field: '开单时间', op: '<', value: '2025-06-01' },
+                { field: '开单时间', op: '<', value: '2025-06-01' },
+            ]);
+        });
+
+        it('BETWEEN 保留为单条 between（起~止），与比较式按出现顺序混排并保留 !=', () => {
+            const sql = 'SELECT a FROM t WHERE [入库时间] BETWEEN #2026-01-01# AND #2026-01-31# '
+                + "AND [购进日期] = '2026-02-01' AND [入库时间] != #2026-02-02#";
+            expect(extractor.extractWhereDatePredicates(sql)).to.deep.equal([
+                { field: '入库时间', op: 'between', value: '2026-01-01~2026-01-31' },
+                { field: '购进日期', op: '=', value: '2026-02-01' },
+                { field: '入库时间', op: '!=', value: '2026-02-02' },
+            ]);
+        });
+
+        it('支持表前缀、引号标识符、单引号 ISO 日期、中文日期与反向比较（操作符对调）', () => {
+            const sql = 'SELECT a FROM t WHERE c."购进日期" >= \'2026-02-01\' '
+                + 'AND #2026-06-01# <= [入库时间] AND `入库时间` <= #2026年12月31日# '
+                + 'AND [入库时间] >= #2026-01-01 08:30#';
+            expect(extractor.extractWhereDatePredicates(sql)).to.deep.equal([
+                { field: '购进日期', op: '>=', value: '2026-02-01' },
+                { field: '入库时间', op: '>=', value: '2026-06-01' },
+                { field: '入库时间', op: '<=', value: '2026-12-31' },
+                { field: '入库时间', op: '>=', value: '2026-01-01 08:30' },
+            ]);
+        });
+
+        it('非法日期与非日期条件被忽略，无日期条件或入参非法时返回空数组', () => {
+            expect(extractor.extractWhereDatePredicates(
+                'SELECT a FROM t WHERE [购进日期] >= #2026-02-31# AND [购进日期] >= #2026-01-01#'
+            )).to.deep.equal([{ field: '购进日期', op: '>=', value: '2026-01-01' }]);
+            expect(extractor.extractWhereDatePredicates("SELECT a FROM t WHERE [单据状态]=3 AND [仓库]='总仓'"))
+                .to.deep.equal([]);
+            expect(extractor.extractWhereDatePredicates('SELECT a FROM t')).to.deep.equal([]);
+            expect(extractor.extractWhereDatePredicates('SELECT a FROM t WHERE [购进日期] >= #2026-01-01# ORDER BY [购进日期]'))
+                .to.deep.equal([{ field: '购进日期', op: '>=', value: '2026-01-01' }]);
+            [undefined, null, 123, {}, '', '   '].forEach((value) => {
+                expect(extractor.extractWhereDatePredicates(value)).to.deep.equal([]);
+            });
+        });
+
+        it('顶层 WHERE 区间内嵌套子查询中的日期条件也会被匹配（不区分括号层级）', () => {
+            const sql = 'SELECT a FROM t WHERE id IN (SELECT id FROM d WHERE [购进日期]>=#2026-01-01#) '
+                + 'AND [入库时间] <= #2026-06-30# ORDER BY [入库时间]';
+            expect(extractor.extractWhereDatePredicates(sql)).to.deep.equal([
+                { field: '购进日期', op: '>=', value: '2026-01-01' },
+                { field: '入库时间', op: '<=', value: '2026-06-30' },
+            ]);
+        });
+    });
+
+    describe('extractWhereMatchPredicates()', () => {
+        it('按出现顺序提取 [字段] LIKE/= 条件，字段 key 与 value 归一化为小写', () => {
+            const sql = "SELECT * FROM [Qry_药品库存] WHERE [药品名称] LIKE '*阿莫*' AND [规格] = '0.25G' AND [数量] = 100";
+            expect(extractor.extractWhereMatchPredicates(sql)).to.deep.equal([
+                { field: '药品名称', key: '药品名称', op: 'like', value: '*阿莫*' },
+                { field: '规格', key: '规格', op: '=', value: '0.25g' },
+                { field: '数量', key: '数量', op: '=', value: '100' },
+            ]);
+        });
+
+        it('支持双引号与负数字面量，field 保留原文大小写、key 转小写', () => {
+            expect(extractor.extractWhereMatchPredicates('SELECT a FROM t WHERE [BillNo] = "A001" AND [Qty] = -3.5'))
+                .to.deep.equal([
+                    { field: 'BillNo', key: 'billno', op: '=', value: 'a001' },
+                    { field: 'Qty', key: 'qty', op: '=', value: '-3.5' },
+                ]);
+        });
+
+        it('日期常量、非方括号字段与非 LIKE/= 条件不被提取', () => {
+            const sql = "SELECT a FROM t WHERE [生产日期] >= #2026-01-01# AND 规格 = '0.25g' "
+                + "AND [数量] <> 10 AND [仓库] IN ('总仓','分仓') AND [名称] NOT LIKE '*a*'";
+            expect(extractor.extractWhereMatchPredicates(sql)).to.deep.equal([]);
+        });
+
+        it('只读顶层 WHERE 区间，SELECT 与 ORDER BY 中的同名写法不参与', () => {
+            expect(extractor.extractWhereMatchPredicates(
+                "SELECT [a] = '1' FROM t ORDER BY [名称] = 'x'"
+            )).to.deep.equal([]);
+            expect(extractor.extractWhereMatchPredicates(
+                "SELECT a FROM t WHERE [厂商] = '爱得' ORDER BY [厂商] = '其他'"
+            )).to.deep.equal([{ field: '厂商', key: '厂商', op: '=', value: '爱得' }]);
+        });
+
+        it('顶层 WHERE 区间内嵌套子查询中的匹配条件也会被提取（与日期谓词同口径）', () => {
+            const sql = "SELECT a FROM t WHERE id IN (SELECT id FROM d WHERE [状态] = 'OK') AND [仓库] = '总仓'";
+            expect(extractor.extractWhereMatchPredicates(sql)).to.deep.equal([
+                { field: '状态', key: '状态', op: '=', value: 'ok' },
+                { field: '仓库', key: '仓库', op: '=', value: '总仓' },
+            ]);
+        });
+
+        it('无 WHERE、无匹配条件或入参非法时返回空数组', () => {
+            expect(extractor.extractWhereMatchPredicates('SELECT a FROM t')).to.deep.equal([]);
+            expect(extractor.extractWhereMatchPredicates('SELECT a FROM t WHERE [状态] <> 3 AND [数量] BETWEEN 1 AND 2')).to.deep.equal([]);
+            [undefined, null, 123, {}, '', '   '].forEach((value) => {
+                expect(extractor.extractWhereMatchPredicates(value)).to.deep.equal([]);
+            });
+        });
+    });
 });
