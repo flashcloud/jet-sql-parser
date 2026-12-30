@@ -32,6 +32,11 @@ extractSQLClauses(`
 - **日期范围语义化**：`extractWhereDateRanges()` 把 `WHERE` 里的日期条件聚合成可直接展示的文案，如 `**购进日期** 2026-01-01 至 2026-12-31`。
 - **日期谓词结构化**：`extractWhereDatePredicates()` 按出现顺序逐条返回 `WHERE` 中未归并的日期谓词 `{ field, op, value }`，不聚合、不换算、不去重，适合逐条比对与校验。
 - **等值/模糊谓词结构化**：`extractWhereMatchPredicates()` 按出现顺序逐条返回 `WHERE` 中 `[字段] LIKE /= 字面量` 的匹配谓词 `{ field, key, op, value }`，适合校验同一字段是否被写入多个不同条件值。
+- **聚合结构判定**：`hasAggregateStructure()` 判断 SQL 是否含顶层 `GROUP BY` / `HAVING` 或聚合函数（`SUM` / `COUNT` / `AVG` / `MAX` / `MIN`），用于区分明细查询与汇总查询。
+- **SELECT 前缀定位**：`matchSelectPrefix()` 兼容 `DISTINCT` / `DISTINCTROW` / `ALL` / `TOP n [PERCENT]` 任意组合，返回 SELECT 列表（第一个输出项）的起始下标。
+- **顶层扫描辅助**：`findTopLevelFromIndex()` 定位顶层 `FROM` 起始下标，`splitTopLevelCommas()` 在顶层按逗号拆分文本（如拆分 SELECT 列表），均跳过括号、注释、引号与带引号标识符内容。
+- **单条 SELECT 清洗校验**：`sanitizeSelectSql()` 去掉 Markdown 代码块围栏与结尾分号，拦截非 SELECT、多语句与 `INSERT/UPDATE/DELETE/...` 等关键字。
+- **SELECT 列解析**：`extractSelectColumns()` 按项返回 SELECT 列表的来源字段、别名与聚合函数 `{ field, key, alias, aggregate }`。
 - **不会抛异常**：任何非法入参（`undefined` / `null` / 非字符串 / 空串）统一返回空值。
 - **零运行时依赖**，自带 TypeScript 类型声明，CommonJS 与 ESM 均可用。
 
@@ -65,6 +70,8 @@ import { extractSQLClauses, type SQLClauses } from 'jet-sql-parser';
 - [日期范围文案规则](#日期范围文案规则)
 - [日期谓词列表](#日期谓词列表)
 - [等值与模糊谓词列表](#等值与模糊谓词列表)
+- [聚合结构判定](#聚合结构判定)
+- [SELECT 列解析与清洗](#select-列解析与清洗)
 - [抽取语义与边界](#抽取语义与边界)
 - [容错约定](#容错约定)
 - [本地开发与发布](#本地开发与发布)
@@ -81,6 +88,12 @@ const {
   extractWhereDateRanges,
   extractWhereDatePredicates,
   extractWhereMatchPredicates,
+  hasAggregateStructure,
+  matchSelectPrefix,
+  findTopLevelFromIndex,
+  splitTopLevelCommas,
+  sanitizeSelectSql,
+  extractSelectColumns,
 } = require('jet-sql-parser');
 
 // 1. 一次拿全三项子句
@@ -128,6 +141,31 @@ extractWhereMatchPredicates(
 //   { field: '规格',     key: '规格',     op: '=',    value: '0.25g' },
 //   { field: '数量',     key: '数量',     op: '=',    value: '100' }
 // ]
+
+// 9. 判断 SQL 是否含聚合/分组结构（区分明细查询与汇总查询）
+hasAggregateStructure('SELECT [药品名称], SUM([数量]) AS [总数] FROM Qry_库存 GROUP BY [药品名称]'); // true
+hasAggregateStructure('SELECT [药品名称], [数量] FROM Qry_库存 WHERE [数量] > 0');                     // false
+
+// 10. 定位 SELECT 列表起始下标（兼容 DISTINCT / ALL / TOP n [PERCENT] 等修饰）
+const sql = 'SELECT TOP 100 [单据号], [金额] FROM Qry_Bill';
+sql.slice(matchSelectPrefix(sql), sql.indexOf(' FROM'));
+// '[单据号], [金额]'
+
+// 11. 顶层 FROM 下标与顶层逗号拆分
+findTopLevelFromIndex('SELECT [a] FROM t'); // 11
+splitTopLevelCommas('[a], IIf([b] > 1, 2, 3), [c]');
+// ['[a]', ' IIf([b] > 1, 2, 3)', ' [c]']
+
+// 12. 清洗并校验单条 SELECT（去围栏与结尾分号，拦截多语句/写操作关键字）
+sanitizeSelectSql('```sql\nSELECT [a] FROM t;\n```'); // 'SELECT [a] FROM t'
+sanitizeSelectSql('SELECT [a] FROM t; DELETE FROM t');       // ''
+
+// 13. 解析 SELECT 列表每一项的来源字段、别名与聚合函数
+extractSelectColumns('SELECT [客户], SUM([金额]) AS [金额合计] FROM Qry_Bill GROUP BY [客户]');
+// [
+//   { field: '客户', key: '客户', alias: '',         aggregate: ''    },
+//   { field: '金额', key: '金额', alias: '金额合计', aggregate: 'SUM' }
+// ]
 ```
 
 ## API 参考
@@ -144,6 +182,12 @@ extractWhereMatchPredicates(
 | `extractWhereDateRanges` | `(sql: string, fields?: QueryField[]) => string[]` | `string[]` | 提取顶层 `WHERE` 中的日期条件，按字段聚合为易读文案；无日期条件返回 `[]` |
 | `extractWhereDatePredicates` | `(sql: string) => WhereDatePredicate[]` | `WhereDatePredicate[]` | 提取顶层 `WHERE` 中的日期条件，按出现顺序逐条返回未归并的原始谓词 `{ field, op, value }`；无日期条件返回 `[]` |
 | `extractWhereMatchPredicates` | `(sql: string) => WhereMatchPredicate[]` | `WhereMatchPredicate[]` | 提取顶层 `WHERE` 中 `[字段] LIKE 字面量` / `[字段] = 字面量` 的等值或模糊条件，按出现顺序返回 `{ field, key, op, value }`；无匹配条件返回 `[]` |
+| `hasAggregateStructure` | `(sql: string) => boolean` | `boolean` | 判断 SQL 是否包含聚合/分组结构：顶层 `GROUP BY` / `HAVING` 或（任意括号层级）`sum`/`count`/`avg`/`max`/`min` 函数调用，命中返回 `true` |
+| `matchSelectPrefix` | `(sql: string) => number \| null` | `number \| null` | 匹配开头的 `SELECT` 前缀（兼容 `DISTINCT` / `DISTINCTROW` / `ALL` / `TOP n [PERCENT]` 任意组合），返回 SELECT 列表起始下标；非 SELECT 语句或缺少空白返回 `null` |
+| `findTopLevelFromIndex` | `(sql: string, fromIndex?: number) => number` | `number` | 顶层 `FROM` 的起始下标（跳过括号、注释、引号与带引号标识符内容）；找不到或入参非法返回 `-1` |
+| `splitTopLevelCommas` | `(text: string) => string[]` | `string[]` | 在顶层（括号、注释、引号与带引号标识符之外）按逗号拆分文本，保留片段原始空白；非字符串或空串返回 `[]` |
+| `sanitizeSelectSql` | `(sql: string) => string` | `string` | 清洗并校验单条 SELECT：去掉 Markdown 代码块围栏与结尾分号；非 SELECT、多语句或含 `INSERT` / `UPDATE` / `DELETE` / `DROP` / `ALTER` / `TRUNCATE` / `GRANT` / `REVOKE` / `EXEC` / `EXECUTE` 关键字时返回 `''` |
+| `extractSelectColumns` | `(sql: string) => SelectColumn[]` | `SelectColumn[]` | 解析 SELECT 列表每一项的来源字段、别名与聚合函数 `{ field, key, alias, aggregate }`；`*` 与无法识别来源的表达式被跳过 |
 | `unquoteIdent` | `(value: string) => string` | `string` | 去掉标识符首尾各一个 `[` `]` / `"` / `` ` ``（仅最外层，不拆点号分段，如 `'[dbo].[销售 视图]'` → `'dbo].[销售 视图'`） |
 
 ### 面向底层：掩码串与子句定位
@@ -292,6 +336,63 @@ extractWhereMatchPredicates(
 - **字面量形态**：单引号字符串 `'...'`、双引号字符串 `"..."`、整数或小数 `-?\d+(\.\d+)?`。
 - **容错**：非字符串、空串、无 `WHERE` 或无匹配条件时返回 `[]`，不抛异常。
 
+## 聚合结构判定
+
+`hasAggregateStructure(sql)` 先对 SQL 做掩码（注释、字符串常量与带引号标识符的内容替换为空格），再按以下规则判断查询是否包含聚合/分组结构，用于区分明细查询与汇总查询：
+
+1. 顶层出现 `GROUP BY` 或 `HAVING`（子查询括号内的不算）→ `true`；
+2. 掩码串中出现 `sum(` / `count(` / `avg(` / `max(` / `min(`（不区分大小写，不区分括号层级）→ `true`；
+3. 以上都不满足 → `false`。
+
+```js
+const { hasAggregateStructure } = require('jet-sql-parser');
+
+hasAggregateStructure('SELECT [药品名称], [数量] FROM Qry_库存 WHERE [数量] > 0 ORDER BY [数量] DESC');
+// false
+
+hasAggregateStructure('SELECT [药品名称], SUM([数量]) AS [总数] FROM Qry_库存 GROUP BY [药品名称]');
+// true
+
+hasAggregateStructure('SELECT COUNT(*) AS [总数] FROM Qry_库存');
+// true（只用了聚合函数、没有 GROUP BY 也算）
+
+hasAggregateStructure("SELECT [sum], [count] FROM Qry_库存 WHERE [备注] = 'avg('");
+// false（[sum]、[count] 是字段名、'avg(' 是字符串常量，掩码后不参与匹配）
+```
+
+使用边界：
+
+- **顶层关键字与聚合函数口径不同**：`GROUP BY` / `HAVING` 只认顶层，子查询内的不算；聚合函数对整个掩码串匹配，`SELECT [客户] FROM Qry_Bill WHERE [金额] > (SELECT AVG([金额]) FROM Qry_Bill)` 这类子查询聚合也返回 `true`，`ORDER BY SUM([金额])` 同样算聚合。
+- **不会误判字段名与字符串常量**：掩码阶段会抹掉 `[方括号]` / `"双引号"` / ``反引号`` 标识符内容、`'字符串'` 与注释，`[count]`、`'sum('` 不会命中。
+- **容错**：非字符串、空串返回 `false`，不抛异常。
+
+## SELECT 列解析与清洗
+
+`extractSelectColumns(sql)` 先定位 SELECT 列表区间（`matchSelectPrefix` → `findTopLevelFromIndex`），再用 `splitTopLevelCommas` 逐项拆分，返回：
+
+| 字段 | 说明 |
+| --- | --- |
+| `field` | 来源字段名（去掉 `[]` / `""` / 反引号 引号），大小写保留原文；带表前缀时只取最后一段（`[t].[客户]` → `客户`） |
+| `key` | `field` 的小写形式 |
+| `alias` | AS 别名或省略 AS 的隐式别名（去引号）；无别名为空串 |
+| `aggregate` | 大写聚合函数名 `SUM` / `COUNT` / `AVG` / `MAX` / `MIN`；非聚合列为空串 |
+
+```js
+extractSelectColumns('SELECT DISTINCT [t].[客户] AS [客户名称], SUM([金额]) AS [金额合计], count(orderNo), 1+1 AS [常量] FROM Qry_Bill t');
+// [
+//   { field: '客户',    key: '客户',    alias: '客户名称', aggregate: ''      },
+//   { field: '金额',    key: '金额',    alias: '金额合计', aggregate: 'SUM'   },
+//   { field: 'orderNo', key: 'orderno', alias: '',         aggregate: 'COUNT' }
+// ]
+```
+
+使用边界：
+
+- **只识别标准列引用与单字段聚合**：通配符 `*`、`COUNT(*)`、`1+1` 这类无法确定来源字段的表达式会被跳过。
+- **聚合括号内为 `[方括号]` 字段或 ASCII 裸标识符**：`SUM([金额])`、`count(orderNo)` 可识别；`SUM([a] * [b])` 这类复合表达式不识别。
+- **`splitTopLevelCommas` 不裁剪空白**：片段保留原始空白，需要干净文本请自行 `trim()`。
+- **`sanitizeSelectSql` 的禁用词按原始文本词边界匹配**（保守策略）：字符串常量或标识符中出现 `delete`、`drop` 等完整单词时也会判为非法（如 `WHERE [delete] = 1` 返回 `''`），`[drop_flag]` 这类包含关系不会误判。
+
 ## 抽取语义与边界
 
 - **顶层判定**：`findTopLevelSQLClauses` 依据括号层级过滤，子查询内的关键字不参与定位；`FROM` 后是括号时由 `extractSubqueryFromTarget` 剥离括号递归抽取。
@@ -307,19 +408,22 @@ extractWhereMatchPredicates(
 
 | 入参 | 行为 |
 | --- | --- |
-| `undefined` / `null` / 数字 / 对象 / `''` / 纯空白 | `extract*` 返回 `''`、`extractWhereDateRanges` / `extractWhereDatePredicates` / `extractWhereMatchPredicates` 返回 `[]`、`extractSQLClauses` 返回三项均空的对象、`isSingleFromTarget` / `hasTopLevelKeyword` 返回 `false`、`getSQLBodyEnd` 返回 `0` |
+| `undefined` / `null` / 数字 / 对象 / `''` / 纯空白 | `extract*` 返回 `''`、`extractWhereDateRanges` / `extractWhereDatePredicates` / `extractWhereMatchPredicates` / `extractSelectColumns` / `splitTopLevelCommas` 返回 `[]`、`extractSQLClauses` 返回三项均空的对象、`isSingleFromTarget` / `hasTopLevelKeyword` / `hasAggregateStructure` 返回 `false`、`sanitizeSelectSql` 返回 `''`、`getSQLBodyEnd` 返回 `0`、`matchSelectPrefix` 返回 `null`、`findTopLevelFromIndex` 返回 `-1` |
 | `buildSQLCodeMask` 收到纯空白串 | 返回等长的空白串（不是 `''`） |
 | `findTopLevelSQLClauses` 收到 `''` / `null` | 返回 `[]` |
 | `extractWhereDateRanges` 的 `fields` 为空或非数组 | 直接以 SQL 中的字段原名展示 |
 | `extractWhereDatePredicates` 的入参为空或 SQL 中无日期条件 | 返回 `[]` |
 | `extractWhereMatchPredicates` 的入参为空或 SQL 中无匹配条件 | 返回 `[]` |
+| `extractSelectColumns` 非 SELECT、缺顶层 FROM 或仅 `*` | 返回 `[]` |
+| `sanitizeSelectSql` 收到非 SELECT、多语句或禁用关键字 | 返回 `''` |
+| `findTopLevelFromIndex` 找不到顶层 FROM | 返回 `-1` |
 | `unquoteIdent` 收到非字符串 | 返回 `''` |
 
 ## 本地开发与发布
 
 ```bash
 npm install          # 安装 mocha + chai（仅开发期依赖）
-npm test             # 运行 73 个单元用例
+npm test             # 运行 99 个单元用例
 npm run pack:check   # 预览将发布到 npm 的文件清单（files 白名单）
 ```
 

@@ -451,4 +451,232 @@ describe('sqlClauseExtractor MS Access SQL 子句抽取测试', function() {
             });
         });
     });
+
+    describe('hasAggregateStructure()', () => {
+        it('明细查询（无分组与聚合函数）返回 false', () => {
+            expect(extractor.hasAggregateStructure(
+                'SELECT [药品名称], [数量] FROM Qry_库存 WHERE [数量] > 0 ORDER BY [数量] DESC'
+            )).to.equal(false);
+        });
+
+        it('顶层 GROUP BY / HAVING（含跨行与大小写）返回 true', () => {
+            expect(extractor.hasAggregateStructure(
+                'SELECT [药品名称] FROM Qry_库存 GROUP BY [药品名称]'
+            )).to.equal(true);
+            expect(extractor.hasAggregateStructure(
+                'SELECT [客户] FROM Qry_Bill GROUP BY [客户] HAVING COUNT(*) > 1'
+            )).to.equal(true);
+            expect(extractor.hasAggregateStructure(
+                'select [客户] from Qry_Bill group\nby [客户] having sum([金额]) > 0'
+            )).to.equal(true);
+        });
+
+        it('只有聚合函数（无 GROUP BY）也返回 true', () => {
+            expect(extractor.hasAggregateStructure('SELECT COUNT(*) AS [总数] FROM Qry_库存')).to.equal(true);
+            expect(extractor.hasAggregateStructure('SELECT Sum([金额]) FROM Qry_Bill')).to.equal(true);
+            expect(extractor.hasAggregateStructure('SELECT AVG([单价]), MAX([数量]), MIN([数量]) FROM Qry_库存')).to.equal(true);
+        });
+
+        it('字段名、字符串常量与注释中的聚合样式文本不误判', () => {
+            expect(extractor.hasAggregateStructure(
+                "SELECT [sum], [count] FROM Qry_库存 WHERE [备注] = 'avg(' -- max("
+            )).to.equal(false);
+            expect(extractor.hasAggregateStructure(
+                'SELECT [名称] FROM Qry_库存 /* GROUP BY [名称] */'
+            )).to.equal(false);
+        });
+
+        it('GROUP BY 只认顶层，聚合函数不区分括号层级', () => {
+            expect(extractor.hasAggregateStructure(
+                'SELECT * FROM (SELECT [客户] FROM Qry_Bill GROUP BY [客户]) AS t'
+            )).to.equal(false);
+            expect(extractor.hasAggregateStructure(
+                'SELECT [客户] FROM Qry_Bill WHERE [金额] > (SELECT AVG([金额]) FROM Qry_Bill)'
+            )).to.equal(true);
+            expect(extractor.hasAggregateStructure(
+                'SELECT [客户] FROM Qry_Bill ORDER BY SUM([金额]) DESC'
+            )).to.equal(true);
+        });
+
+        it('非字符串或空串返回 false', () => {
+            [undefined, null, 123, {}, '', '   '].forEach((value) => {
+                expect(extractor.hasAggregateStructure(value)).to.equal(false);
+            });
+        });
+    });
+
+    describe('matchSelectPrefix()', () => {
+        it('返回 SELECT 列表起始下标（含前导空白、多个空白与大小写）', () => {
+            const sql = 'SELECT [a], [b] FROM t';
+            expect(extractor.matchSelectPrefix(sql)).to.equal(sql.indexOf('[a]'));
+            const padded = '  SeLeCt   [a] FROM t';
+            expect(extractor.matchSelectPrefix(padded)).to.equal(padded.indexOf('[a]'));
+            const tab = 'select\t[a] FROM t';
+            expect(extractor.matchSelectPrefix(tab)).to.equal(tab.indexOf('[a]'));
+        });
+
+        it('兼容 DISTINCT / DISTINCTROW / ALL / TOP n [PERCENT] 任意组合', () => {
+            const cases = [
+                'SELECT DISTINCT [a] FROM t',
+                'SELECT ALL [a] FROM t',
+                'SELECT DISTINCTROW [a] FROM t',
+                'SELECT TOP 100 [a] FROM t',
+                'Select DISTINCT Top 10 Percent [a] FROM t',
+                'SELECT ALL DISTINCT [a] FROM t',
+                'select top 1 percent distinctrow all [a] from t'
+            ];
+            cases.forEach((sql) => {
+                expect(extractor.matchSelectPrefix(sql)).to.equal(sql.indexOf('[a]'), sql);
+            });
+        });
+
+        it('TOP 后面不是数字或缺少空白时停止匹配，返回已消耗前缀的下标', () => {
+            const sql = 'SELECT TOP 10x [a] FROM t';
+            expect(extractor.matchSelectPrefix(sql)).to.equal('SELECT '.length);
+            expect(extractor.matchSelectPrefix('SELECT DISTINCT')).to.equal('SELECT '.length);
+        });
+
+        it('不以 SELECT 开头、SELECT 后缺空白或入参非法时返回 null', () => {
+            expect(extractor.matchSelectPrefix('INSERT INTO t SELECT a FROM t')).to.equal(null);
+            expect(extractor.matchSelectPrefix('WHERE a=1 SELECT b')).to.equal(null);
+            expect(extractor.matchSelectPrefix('SELECT')).to.equal(null);
+            expect(extractor.matchSelectPrefix('SELECT* FROM t')).to.equal(null);
+            [undefined, null, 123, {}, '', '   '].forEach((value) => {
+                expect(extractor.matchSelectPrefix(value)).to.equal(null);
+            });
+        });
+    });
+
+    describe('findTopLevelFromIndex()', () => {
+        it('返回顶层 FROM 的起始下标', () => {
+            const sql = 'SELECT [a], [b] FROM [dbo].[视图]';
+            expect(extractor.findTopLevelFromIndex(sql)).to.equal(sql.indexOf(' FROM ') + 1);
+            expect(extractor.findTopLevelFromIndex(sql, 100)).to.equal(-1);
+        });
+
+        it('跳过字符串、注释、带引号标识符与子查询中的 FROM', () => {
+            const sql = "SELECT 'FROM x' AS [from], (SELECT [a] FROM sub) AS s FROM main -- FROM tail";
+            expect(extractor.findTopLevelFromIndex(sql)).to.equal(sql.lastIndexOf('FROM main'));
+            const quoted = 'SELECT "from", [from] FROM t';
+            expect(extractor.findTopLevelFromIndex(quoted)).to.equal(quoted.indexOf('FROM t'));
+        });
+
+        it('按 fromIndex 跳过前面的 FROM，并按关键词边界识别', () => {
+            const sql = 'SELECT a FROM t1 UNION SELECT b FROM t2';
+            const first = sql.indexOf('FROM t1');
+            const second = sql.indexOf('FROM t2');
+            expect(extractor.findTopLevelFromIndex(sql)).to.equal(first);
+            expect(extractor.findTopLevelFromIndex(sql, first + 1)).to.equal(second);
+            expect(extractor.findTopLevelFromIndex('SELECT from_date FROM t')).to.equal('SELECT from_date '.length);
+        });
+
+        it('无 FROM 或入参非法时返回 -1', () => {
+            expect(extractor.findTopLevelFromIndex('SELECT 1')).to.equal(-1);
+            [undefined, null, 123, {}, '', '   '].forEach((value) => {
+                expect(extractor.findTopLevelFromIndex(value)).to.equal(-1);
+            });
+        });
+    });
+
+    describe('splitTopLevelCommas()', () => {
+        it('按顶层逗号拆分并保留片段原文与空白', () => {
+            expect(extractor.splitTopLevelCommas('[a], [b], SUM([c])'))
+                .to.deep.equal(['[a]', ' [b]', ' SUM([c])']);
+            expect(extractor.splitTopLevelCommas('[a]')).to.deep.equal(['[a]']);
+        });
+
+        it('忽略括号、引号、带引号标识符与注释中的逗号', () => {
+            expect(extractor.splitTopLevelCommas('IIf([a] > 1, 2, 3) AS [x], [b]'))
+                .to.deep.equal(['IIf([a] > 1, 2, 3) AS [x]', ' [b]']);
+            expect(extractor.splitTopLevelCommas('[a, b], "c, d", `e, f`'))
+                .to.deep.equal(['[a, b]', ' "c, d"', ' `e, f`']);
+            expect(extractor.splitTopLevelCommas("'it''s, ok' AS [s], [b]"))
+                .to.deep.equal(["'it''s, ok' AS [s]", ' [b]']);
+            expect(extractor.splitTopLevelCommas('[a], -- x, y\n[b]'))
+                .to.deep.equal(['[a]', ' -- x, y\n[b]']);
+        });
+
+        it('空串与非字符串返回空数组', () => {
+            [undefined, null, 123, {}, '', []].forEach((value) => {
+                expect(extractor.splitTopLevelCommas(value)).to.deep.equal([]);
+            });
+        });
+    });
+
+    describe('sanitizeSelectSql()', () => {
+        it('去掉首尾空白、Markdown 代码块围栏与结尾分号', () => {
+            expect(extractor.sanitizeSelectSql('  SELECT [a] FROM t  ')).to.equal('SELECT [a] FROM t');
+            expect(extractor.sanitizeSelectSql('```sql\nSELECT [a] FROM t;\n```')).to.equal('SELECT [a] FROM t');
+            expect(extractor.sanitizeSelectSql('```\nselect [a] from t\n```')).to.equal('select [a] from t');
+            expect(extractor.sanitizeSelectSql('SELECT [a] FROM t;;')).to.equal('SELECT [a] FROM t');
+        });
+
+        it('非 SELECT 语句或入参非法返回空串', () => {
+            expect(extractor.sanitizeSelectSql('UPDATE t SET a=1')).to.equal('');
+            expect(extractor.sanitizeSelectSql('WITH x AS (SELECT 1) SELECT * FROM x')).to.equal('');
+            expect(extractor.sanitizeSelectSql('SELECTED FROM t')).to.equal('');
+            expect(extractor.sanitizeSelectSql('')).to.equal('');
+            [undefined, null, 123, {}, []].forEach((value) => {
+                expect(extractor.sanitizeSelectSql(value)).to.equal('');
+            });
+        });
+
+        it('多语句或含禁用关键字判为非法（禁用词按原始文本词边界匹配）', () => {
+            expect(extractor.sanitizeSelectSql('SELECT [a] FROM t; DELETE FROM t')).to.equal('');
+            expect(extractor.sanitizeSelectSql('select [a]; from t')).to.equal('');
+            expect(extractor.sanitizeSelectSql('SELECT [a] FROM t WHERE [delete] = 1')).to.equal('');
+            expect(extractor.sanitizeSelectSql('select [drop_flag] from t')).to.equal('select [drop_flag] from t');
+        });
+
+        it('UNION 等合法单条 SELECT 原样保留', () => {
+            const sql = 'select * from t union all select * from t2';
+            expect(extractor.sanitizeSelectSql(sql)).to.equal(sql);
+        });
+    });
+
+    describe('extractSelectColumns()', () => {
+        it('解析来源字段与显式/隐式别名（去引号）', () => {
+            const sql = 'SELECT [t].[客户] AS [客户名称], [t].[金额] [金额别名], [备注] AS "note", [数量] AS `qty`, [t].[单据号] FROM Qry_Bill t';
+            expect(extractor.extractSelectColumns(sql)).to.deep.equal([
+                { field: '客户', key: '客户', alias: '客户名称', aggregate: '' },
+                { field: '金额', key: '金额', alias: '金额别名', aggregate: '' },
+                { field: '备注', key: '备注', alias: 'note', aggregate: '' },
+                { field: '数量', key: '数量', alias: 'qty', aggregate: '' },
+                { field: '单据号', key: '单据号', alias: '', aggregate: '' }
+            ]);
+        });
+
+        it('解析聚合函数表达式与字段名', () => {
+            const sql = 'SELECT [客户], SUM([金额]) AS [金额合计], count(orderNo), AVG([折扣]) FROM Qry_Bill GROUP BY [客户]';
+            expect(extractor.extractSelectColumns(sql)).to.deep.equal([
+                { field: '客户', key: '客户', alias: '', aggregate: '' },
+                { field: '金额', key: '金额', alias: '金额合计', aggregate: 'SUM' },
+                { field: 'orderNo', key: 'orderno', alias: '', aggregate: 'COUNT' },
+                { field: '折扣', key: '折扣', alias: '', aggregate: 'AVG' }
+            ]);
+        });
+
+        it('兼容 SELECT 前缀修饰符，跳过 * 与无法识别来源的表达式', () => {
+            const sql = 'SELECT DISTINCT TOP 10 *, [a], 1+1 AS [常量] FROM t';
+            expect(extractor.extractSelectColumns(sql)).to.deep.equal([
+                { field: 'a', key: 'a', alias: '', aggregate: '' }
+            ]);
+        });
+
+        it('无法确定来源的聚合表达式（如 COUNT(*)）被跳过', () => {
+            const sql = 'SELECT COUNT(*) AS [总数], [a] FROM t';
+            expect(extractor.extractSelectColumns(sql)).to.deep.equal([
+                { field: 'a', key: 'a', alias: '', aggregate: '' }
+            ]);
+        });
+
+        it('非 SELECT 语句、缺顶层 FROM、仅通配符或入参非法返回空数组', () => {
+            expect(extractor.extractSelectColumns('UPDATE t SET a=1')).to.deep.equal([]);
+            expect(extractor.extractSelectColumns('SELECT [a]')).to.deep.equal([]);
+            expect(extractor.extractSelectColumns('SELECT * FROM t')).to.deep.equal([]);
+            [undefined, null, 123, {}, '', '   '].forEach((value) => {
+                expect(extractor.extractSelectColumns(value)).to.deep.equal([]);
+            });
+        });
+    });
 });

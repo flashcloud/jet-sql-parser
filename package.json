@@ -1,6 +1,6 @@
 {
   "name": "jet-sql-parser",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "MS Access 风格 SQL 子句抽取工具：零依赖从 SELECT 语句中抽取 FROM 数据视图名、顶层 WHERE 条件、ORDER BY 排序文本与 WHERE 日期范围文案",
   "keywords": [
     "sql",

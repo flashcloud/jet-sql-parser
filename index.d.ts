@@ -96,3 +96,47 @@ export interface WhereMatchPredicate {
  * 无条件或入参非法时返回 []。
  */
 export function extractWhereMatchPredicates(sql: string): WhereMatchPredicate[];
+
+/**
+ * 判断 SQL 是否包含聚合/分组结构（用于区分明细查询与汇总查询）。
+ * 顶层出现 GROUP BY 或 HAVING（子查询括号内的不算），或掩码串中出现
+ * sum/count/avg/max/min 函数调用（不区分括号层级）时返回 true。
+ * 非字符串、空串返回 false。
+ */
+export function hasAggregateStructure(sql: string): boolean;
+
+/**
+ * 匹配 SELECT 语句开头的 SELECT 前缀（兼容 DISTINCTROW / DISTINCT / ALL / TOP n [PERCENT] 任意组合），
+ * 返回 SELECT 列表（第一个输出项）的起始下标。
+ * 非字符串、不以 SELECT 开头或 SELECT 后缺少空白时返回 null。
+ */
+export function matchSelectPrefix(sql: string): number | null;
+
+/** 从指定下标向后查找顶层 FROM 关键字位置；找不到或入参非法返回 -1 */
+export function findTopLevelFromIndex(sqlString: string, fromIndex?: number): number;
+
+/** 在顶层（括号、注释、引号与带引号标识符之外）按逗号拆分文本；非字符串或空串返回 [] */
+export function splitTopLevelCommas(text: string): string[];
+
+/**
+ * 清洗并校验单条 SELECT 语句：去掉 Markdown 代码块围栏与结尾分号，只允许单条 SELECT，
+ * 出现多语句或 INSERT/UPDATE/DELETE/DROP/ALTER/TRUNCATE/GRANT/REVOKE/EXEC/EXECUTE 等关键字时返回空串。
+ */
+export function sanitizeSelectSql(sql: string): string;
+
+export interface SelectColumn {
+    /** 来源字段/列名（已去掉 []/""/`` 引号），大小写保留原文 */
+    field: string;
+    /** 小写字段名，便于大小写不敏感匹配 */
+    key: string;
+    /** AS 别名（已去掉引号）；无别名时为空串 */
+    alias: string;
+    /** 大写聚合函数名（SUM/COUNT/AVG/MAX/MIN）；非聚合列为空串 */
+    aggregate: string;
+}
+
+/**
+ * 解析 SELECT 列表每一项的来源字段、别名与聚合函数（按 SELECT 出现顺序，同一字段可出现多次）。
+ * 通配符 * 与无法识别来源字段的表达式会被跳过；非 SELECT 语句、缺少顶层 FROM 或入参非法时返回 []。
+ */
+export function extractSelectColumns(sql: string): SelectColumn[];
